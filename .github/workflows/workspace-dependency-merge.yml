@@ -1,0 +1,93 @@
+name: Workspace dependency merge
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+  actions: read
+concurrency:
+  group: workspace-dependency-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  dependency-merge:
+    name: Merge Dependabot updates
+    if: >-
+      github.repository == 'uwe-schwarz/iq42-de' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Verify signed Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98
+      # Security group and minor/patch version groups only; ungrouped (major) updates stay for review.
+      - name: Merge grouped updates after independent CI
+        if: contains(fromJSON('["workspace-security","minor-and-patch","production","development"]'), steps.metadata.outputs.dependency-group)
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+              // This privileged workflow reads API metadata only. Never execute or check out PR code.
+              const repo = context.repo;
+              const pull_number = context.payload.pull_request.number;
+              const expectedHead = context.payload.pull_request.head.sha;
+              const pause = () => new Promise(resolve => setTimeout(resolve, 30000));
+              let readySince = null;
+              for (let attempt = 0; attempt < 60; attempt++) {
+                const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number });
+                if (pr.state !== 'open' || pr.head.sha !== expectedHead) return;
+                if (pr.draft || pr.user.login !== 'dependabot[bot]' || pr.head.repo.full_name !== context.payload.repository.full_name) {
+                  throw new Error('Pull request identity changed; refusing automated merge.');
+                }
+                const refs = [...new Set([pr.head.sha, pr.merge_commit_sha].filter(Boolean))];
+                const checks = [];
+                const statuses = [];
+                for (const ref of refs) {
+                  checks.push(...await github.paginate(github.rest.checks.listForRef, { ...repo, ref, per_page: 100 }));
+                  const { data: combined } = await github.rest.repos.getCombinedStatusForRef({ ...repo, ref, per_page: 100 });
+                  if (combined.total_count > 100) throw new Error('Too many commit statuses to verify safely.');
+                  statuses.push(...combined.statuses);
+                }
+                const external = checks.filter(check => check.name !== 'Merge Dependabot updates');
+                // The merge workflow may be indexed under the PR head too; it must not wait on itself.
+                const workflows = (await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
+                  { ...repo, head_sha: pr.head.sha, per_page: 100 }))
+                  .filter(run => run.id !== context.runId);
+                const unfinished = external.some(check => check.status !== 'completed') ||
+                  statuses.some(status => status.state === 'pending') || workflows.some(run => run.status !== 'completed');
+                const failed = external.some(check => check.status === 'completed' && !['success', 'skipped', 'neutral'].includes(check.conclusion)) ||
+                  statuses.some(status => ['error', 'failure'].includes(status.state)) ||
+                  workflows.some(run => run.status === 'completed' && !['success', 'skipped', 'neutral'].includes(run.conclusion));
+                if (failed) throw new Error('Independent CI failed; leaving the Dependabot update open.');
+                const passed = external.some(check => check.conclusion === 'success') || statuses.some(status => status.state === 'success');
+                if (!unfinished && passed && pr.mergeable === true && pr.mergeable_state === 'clean') {
+                  const reviews = await github.paginate(github.rest.pulls.listReviews, { ...repo, pull_number, per_page: 100 });
+                  const latest = new Map();
+                  for (const review of reviews) {
+                    if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) latest.set(review.user.id, review.state);
+                  }
+                  if ([...latest.values()].includes('CHANGES_REQUESTED')) throw new Error('A reviewer requested changes.');
+                  // Allow queued CI to become visible before merging on repositories without branch rules.
+                  if (readySince === null) readySince = Date.now();
+                  if (Date.now() - readySince < 60000) {
+                    await pause();
+                    continue;
+                  }
+                  const request = { ...repo, pull_number, sha: expectedHead, merge_method: 'squash' };
+                  if (request.merge_method === 'squash') {
+                    request.commit_title = pr.title + ' (#' + pull_number + ')';
+                    request.commit_message = pr.body || '';
+                  }
+                  const { data: result } = await github.rest.pulls.merge(request);
+                  if (!result.merged) throw new Error('GitHub refused the merge: ' + result.message);
+                  core.info('Merged verified grouped Dependabot update after successful CI.');
+                  return;
+                }
+                readySince = null;
+                await pause();
+              }
+              throw new Error('No successful independent CI or merge readiness within 30 minutes; inspect the PR and rerun this workflow.');
